@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from . import planner, schemas
+from . import planner, scan, schemas
 from .database import (
     Channel,
     ForbiddenGroup,
     ForbiddenMember,
     Mic,
     Plan,
+    ScanReading,
     SessionLocal,
     bump_version,
     get_version,
@@ -104,7 +106,36 @@ def _validate_channel_refs(db: Session, *refs: Optional[str]) -> None:
 
 
 def _serialize_plan(db: Session, plan_row: Plan) -> schemas.PlanOut:
+    """Serialise a plan and judge scan expiry at query time.
+
+    ``stale`` compares the live-state version. ``scan_stale`` recomputes, right
+    now, which channels are enterable under scan verification and compares
+    that set with the one frozen at issue. Readings reaching their 60-second
+    limit shrink the set, so a scan plan can go stale with no new report at
+    all. The whole plan was computed against a single ``judgement_at`` instant.
+    """
     current = get_version(db)
+    enterable_at_issue = (
+        json.loads(plan_row.enterable_json)
+        if plan_row.enterable_json is not None
+        else None
+    )
+
+    scan_stale = False
+    if plan_row.use_scan:
+        if plan_row.judgement_at is None or enterable_at_issue is None:
+            scan_stale = True
+        else:
+            enterable_now = _enterable_channels(
+                db, _channel_names(db), scan.now_utc()
+            )
+            scan_stale = enterable_now != set(enterable_at_issue)
+
+    snapshot = json.loads(plan_row.snapshot_json)
+    stored_judgement = (
+        scan.from_storage(plan_row.judgement_at)
+        if plan_row.judgement_at is not None else None
+    )
     return schemas.PlanOut(
         plan_id=plan_row.id,
         state_version=plan_row.state_version,
@@ -113,13 +144,53 @@ def _serialize_plan(db: Session, plan_row: Plan) -> schemas.PlanOut:
         feasible=plan_row.feasible,
         reason=plan_row.reason,
         steps=json.loads(plan_row.steps_json),
-        goal=json.loads(plan_row.snapshot_json).get("goal"),
+        goal=snapshot.get("goal"),
+        use_scan=plan_row.use_scan,
+        scan_stale=scan_stale,
+        expired=(current != plan_row.state_version) or scan_stale,
+        judgement_at=stored_judgement,
+        enterable_channels=enterable_at_issue,
     )
 
 
-def _compute_and_persist(db: Session, plan_row: Optional[Plan] = None) -> Plan:
+def _enterable_channels(
+    db: Session, channel_names, as_of: datetime
+) -> set[str]:
+    """Channels a mic may move into at one instant under scan verification.
+
+    Requirements: not manually marked externally occupied, and both points
+    have a currently valid reading reporting no outside signal.
+    """
+    occupied = {
+        c.name
+        for c in db.query(Channel).filter(Channel.name.in_(channel_names)).all()
+        if c.externally_occupied
+    }
+    enterable = set()
+    for name in channel_names:
+        if name in occupied:
+            continue
+        status = scan.evaluate_channel(db, name, as_of)
+        if status.scan_clear:
+            enterable.add(name)
+    return enterable
+
+
+def _compute_and_persist(
+    db: Session,
+    plan_row: Optional[Plan] = None,
+    use_scan: bool = False,
+) -> Plan:
     state = _load_live_state(db)
-    result = planner.plan(state)
+    judgement_at = scan.now_utc()
+
+    if use_scan:
+        enterable = _enterable_channels(db, state.candidates, judgement_at)
+        result = planner.plan(state, enterable_channels=enterable)
+    else:
+        enterable = None
+        result = planner.plan(state)
+
     version = get_version(db)
     snapshot = _snapshot(db)
     snapshot["goal"] = list(state.targets)
@@ -133,6 +204,14 @@ def _compute_and_persist(db: Session, plan_row: Optional[Plan] = None) -> Plan:
     plan_row.reason = result.reason
     plan_row.steps_json = json.dumps(result.steps, ensure_ascii=False)
     plan_row.snapshot_json = json.dumps(snapshot, ensure_ascii=False)
+    plan_row.use_scan = use_scan
+    plan_row.judgement_at = (
+        scan.to_storage(judgement_at) if use_scan else None
+    )
+    plan_row.enterable_json = (
+        json.dumps(sorted(enterable), ensure_ascii=False)
+        if enterable is not None else None
+    )
     db.commit()
     db.refresh(plan_row)
     return plan_row
@@ -184,9 +263,12 @@ app = FastAPI(
     title="剧场话筒换频台",
     description=(
         "登记话筒当前/目标频道、候选频道（含外场占用）与禁配组，"
-        "并按实况生成步数最少的换频单。每步只换一支话筒。"
+        "并按实况生成步数最少的换频单。每步只换一支话筒。\n\n"
+        "可选扫频核对：分开登记舞台口/侧台读数，60 秒内有效且两处都报"
+        "无外场信号、又未被手工标占的频道才可换入；出单可选用该结果，"
+        "单据会标出读数到期导致的可换入集合变化。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -449,17 +531,216 @@ def delete_forbidden_group(group_id: int, db: Session = Depends(get_db)):
 
 
 # --------------------------------------------------------------------------
+# Scan readings
+# --------------------------------------------------------------------------
+
+@app.post("/scan/readings", response_model=schemas.ScanReportOut,
+          status_code=201, tags=["scan"])
+def report_scan_readings(body: schemas.ScanReportIn,
+                         db: Session = Depends(get_db)):
+    """Register partial scan readings for one or more candidate channels.
+
+    Each reading names one measurement point, the channel, the UTC sample
+    instant and whether an outside signal was heard. For a given point and
+    channel the newest sample wins; an equal-time re-report keeps the original
+    stored value. The sample instant may not be later than the server's
+    receipt time.
+    """
+    with write_lock:
+        received = scan.now_utc()
+        received_storage = scan.to_storage(received)
+        channels = {c.name: c for c in db.query(Channel).all()}
+
+        unknown = sorted({
+            r.channel for r in body.readings if r.channel not in channels
+        })
+        if unknown:
+            raise HTTPException(
+                400, f"频道不存在（请先登记候选频道）: {unknown}"
+            )
+
+        for r in body.readings:
+            sampled = r.sampled_at.astimezone(timezone.utc)
+            if sampled > received:
+                raise HTTPException(
+                    400,
+                    f"采样时刻不能晚于服务收到上报的时刻: "
+                    f"{r.point}/{r.channel}",
+                )
+
+        stored: list[schemas.ScanReadingStoredOut] = []
+        ignored: list[schemas.ScanReadingStoredOut] = []
+
+        for r in body.readings:
+            ch = channels[r.channel]
+            sampled_storage = scan.to_storage(r.sampled_at)
+            latest = (
+                db.query(ScanReading)
+                .filter_by(point=r.point, channel_name=ch.name)
+                .order_by(ScanReading.sampled_at.desc(), ScanReading.id.asc())
+                .first()
+            )
+            # Older or equal sample never replaces the live value.
+            if latest is not None and latest.sampled_at >= sampled_storage:
+                ignored.append(schemas.ScanReadingStoredOut(
+                    point=r.point,
+                    channel=ch.name,
+                    channel_id=ch.id,
+                    external_signal=latest.external_signal,
+                    sampled_at=scan.from_storage(latest.sampled_at),
+                    received_at=scan.from_storage(latest.received_at),
+                    outcome="stale_ignored",
+                ))
+                continue
+
+            row = ScanReading(
+                point=r.point,
+                channel_name=ch.name,
+                sampled_at=sampled_storage,
+                received_at=received_storage,
+                external_signal=r.external_signal,
+            )
+            db.add(row)
+            db.flush()
+            stored.append(schemas.ScanReadingStoredOut(
+                point=r.point,
+                channel=ch.name,
+                channel_id=ch.id,
+                external_signal=row.external_signal,
+                sampled_at=scan.from_storage(row.sampled_at),
+                received_at=scan.from_storage(row.received_at),
+                outcome="kept",
+            ))
+
+        db.commit()
+        return schemas.ScanReportOut(
+            state_version=get_version(db),
+            received_at=received,
+            stored=stored,
+            ignored=ignored,
+        )
+
+
+def _scan_status_out(
+    db: Session, as_of: datetime
+) -> schemas.ChannelScanListOut:
+    channels = db.query(Channel).order_by(Channel.id).all()
+    items: list[schemas.ChannelScanStatusOut] = []
+    for ch in channels:
+        status = scan.evaluate_channel(db, ch.name, as_of)
+        enterable = (not ch.externally_occupied) and status.scan_clear
+        block_reasons = list(status.block_reasons)
+        if ch.externally_occupied:
+            block_reasons.insert(0, "manually_marked_occupied")
+        items.append(schemas.ChannelScanStatusOut(
+            channel=ch.name,
+            externally_occupied=ch.externally_occupied,
+            enterable=enterable,
+            scan_clear=status.scan_clear,
+            signal_points=status.signal_points,
+            needs_rescan_points=status.needs_rescan_points,
+            block_reasons=block_reasons,
+            points=[
+                schemas.ScanPointStatusOut(
+                    point=p.point,
+                    label=p.label,
+                    status=p.status,
+                    valid=p.valid,
+                    needs_rescan=p.needs_rescan,
+                    external_signal=p.external_signal,
+                    sampled_at=p.sampled_at,
+                    received_at=p.received_at,
+                    age_seconds=p.age_seconds,
+                )
+                for p in status.points.values()
+            ],
+        ))
+    return schemas.ChannelScanListOut(
+        state_version=get_version(db),
+        as_of=as_of,
+        ttl_seconds=int(scan.READING_TTL.total_seconds()),
+        channels=items,
+    )
+
+
+@app.get("/scan/channels", response_model=schemas.ChannelScanListOut,
+         tags=["scan"])
+def list_scan_channels(
+    as_of: Optional[datetime] = Query(
+        default=None,
+        description="可选，按指定 UTC 时刻判定（用于查看读数到期）；默认服务当前时刻",
+    ),
+    db: Session = Depends(get_db),
+):
+    """Per-channel scan overview, including manual marks and signal/rescan."""
+    moment = as_of if as_of is not None else scan.now_utc()
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise HTTPException(400, "as_of 必须带时区（应为 UTC）")
+    return _scan_status_out(db, moment.astimezone(timezone.utc))
+
+
+@app.get("/scan/channels/{channel_name}",
+         response_model=schemas.ChannelScanStatusOut, tags=["scan"])
+def get_scan_channel(
+    channel_name: str,
+    as_of: Optional[datetime] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    moment = as_of if as_of is not None else scan.now_utc()
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise HTTPException(400, "as_of 必须带时区（应为 UTC）")
+    ch = db.query(Channel).filter_by(name=channel_name).first()
+    if ch is None:
+        raise HTTPException(404, "频道不存在")
+    status = scan.evaluate_channel(db, ch.name, moment.astimezone(
+        timezone.utc
+    ))
+    return schemas.ChannelScanStatusOut(
+        channel=ch.name,
+        externally_occupied=ch.externally_occupied,
+        enterable=(not ch.externally_occupied) and status.scan_clear,
+        scan_clear=status.scan_clear,
+        signal_points=status.signal_points,
+        needs_rescan_points=status.needs_rescan_points,
+        block_reasons=(
+            (["manually_marked_occupied"] if ch.externally_occupied else [])
+            + list(status.block_reasons)
+        ),
+        points=[
+            schemas.ScanPointStatusOut(
+                point=p.point,
+                label=p.label,
+                status=p.status,
+                valid=p.valid,
+                needs_rescan=p.needs_rescan,
+                external_signal=p.external_signal,
+                sampled_at=p.sampled_at,
+                received_at=p.received_at,
+                age_seconds=p.age_seconds,
+            )
+            for p in status.points.values()
+        ],
+    )
+
+
+# --------------------------------------------------------------------------
 # Plans
 # --------------------------------------------------------------------------
 
 @app.post("/plans", response_model=schemas.PlanOut, status_code=201,
           tags=["plans"])
-def issue_plan(db: Session = Depends(get_db)):
-    """Compute the minimum-step change plan against the current live state."""
+def issue_plan(body: Optional[schemas.PlanOptions] = None,
+               db: Session = Depends(get_db)):
+    """Compute the minimum-step change plan against the current live state.
+
+    Pass ``{"use_scan": true}`` to let fresh scan readings decide which
+    channels may be entered.
+    """
+    use_scan = bool(body.use_scan) if body is not None else False
     with write_lock:
         if db.query(Mic).count() == 0:
             raise HTTPException(400, "尚未登记任何话筒，无法排单")
-        return _serialize_plan(db, _compute_and_persist(db))
+        return _serialize_plan(db, _compute_and_persist(db, use_scan=use_scan))
 
 
 @app.get("/plans", response_model=list[schemas.PlanOut], tags=["plans"])
@@ -478,10 +759,20 @@ def get_plan(plan_id: int, db: Session = Depends(get_db)):
 
 @app.post("/plans/{plan_id}/reissue", response_model=schemas.PlanOut,
           tags=["plans"])
-def reissue_plan(plan_id: int, db: Session = Depends(get_db)):
-    """Re-run the planner against the latest live state on the same plan."""
+def reissue_plan(plan_id: int, body: Optional[schemas.PlanOptions] = None,
+                 db: Session = Depends(get_db)):
+    """Re-run the planner against the latest live state on the same plan.
+
+    The scan-verification option of the original plan is reused unless the
+    request body explicitly overrides it.
+    """
     with write_lock:
         row = db.get(Plan, plan_id)
         if row is None:
             raise HTTPException(404, "换频单不存在")
-        return _serialize_plan(db, _compute_and_persist(db, row))
+        use_scan = row.use_scan
+        if body is not None and "use_scan" in body.model_fields_set:
+            use_scan = body.use_scan
+        return _serialize_plan(
+            db, _compute_and_persist(db, row, use_scan=use_scan)
+        )

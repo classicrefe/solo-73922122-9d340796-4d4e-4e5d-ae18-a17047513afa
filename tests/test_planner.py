@@ -156,3 +156,27 @@ def test_five_mics_eight_channels_runs_quickly():
         assert s["to_channel"] not in assignment.values()
         assignment[mic] = s["to_channel"]
     assert assignment == {f"M{i}": f"CH{6 - i}" for i in range(1, 6)}
+
+
+def test_scan_enterable_set_limits_destinations():
+    # CH4 is free of external marks but not scan-verified -> cannot be entered.
+    r = plan(make_state(("CH1", "CH2"), ("CH2", "CH1"),
+                        candidates=("CH1", "CH2", "CH3", "CH4")),
+             enterable_channels={"CH1", "CH2", "CH3"})
+    assert r.feasible
+    assert all(s["to_channel"] != "CH4" for s in r.steps)
+    assert len(r.steps) == 3
+
+
+def test_scan_enterable_set_blocks_goal_with_scan_reason():
+    r = plan(make_state(("CH1", "CH2"), ("CH2", "CH1")),
+             enterable_channels={"CH1", "CH2"})  # no buffer verified
+    assert not r.feasible
+    assert "扫频" in r.reason
+
+
+def test_scan_enterable_set_still_allows_keeping_current_channel():
+    r = plan(make_state(("CH4", "CH1"), ("CH4", "CH2")),
+             enterable_channels={"CH1", "CH2"})
+    assert r.feasible
+    assert [(s["mic_name"], s["to_channel"]) for s in r.steps] == [("M2", "CH2")]

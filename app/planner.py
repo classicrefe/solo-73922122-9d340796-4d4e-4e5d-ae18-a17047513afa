@@ -12,6 +12,10 @@ Rules (from the theatre workflow):
   by the mic that currently sits on it, but no mic may move *into* such a
   channel. External occupancy therefore only restricts move destinations and
   goal validity, not the starting state.
+* Optionally the outside occupancy of channels is decided by fresh frequency
+  scans instead: the caller passes a set of channels that are scan-verified
+  enterable. A mic may then only move into a channel in that set; keeping the
+  current channel and goal checks follow the same "keep but not enter" rule.
 * Goal: every mic is on its target channel.
 * If no sequence reaches the goal, the planner says so with an explicit reason.
 
@@ -24,6 +28,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
+
+# Sentinel: use ``LiveState.externally_occupied`` for enterability.
+_USE_STATE_OCCUPANCY = object()
 
 
 @dataclass(frozen=True)
@@ -51,7 +58,11 @@ def _holds_forbidden_group(channels_held: frozenset[str], state: LiveState) -> b
     return any(group <= channels_held for group in state.forbidden_groups)
 
 
-def _validate_goal(state: LiveState) -> Optional[str]:
+def _validate_goal(
+    state: LiveState,
+    blocked_channels: frozenset[str],
+    blocked_label: str,
+) -> Optional[str]:
     """Static checks that make the goal unreachable regardless of routing."""
     goal = list(state.targets)
 
@@ -65,15 +76,15 @@ def _validate_goal(state: LiveState) -> Optional[str]:
     if unknown:
         return f"目标频道不在候选频道内: {sorted(unknown)}"
 
-    # An externally occupied channel may be *kept* by the mic already sitting
-    # on it, but no mic may move into one.
+    # A blocked channel may be *kept* by the mic already sitting on it, but no
+    # mic may move into one.
     blocked = [
         state.mic_names[i]
         for i, t in enumerate(goal)
-        if t in state.externally_occupied and state.currents[i] != t
+        if t in blocked_channels and state.currents[i] != t
     ]
     if blocked:
-        return f"目标频道被外场占用，不可换入: {sorted(blocked)}"
+        return f"目标频道{blocked_label}，不可换入: {sorted(blocked)}"
 
     if _holds_forbidden_group(frozenset(goal), state):
         return "目标频道占齐了某个禁配组，无解"
@@ -81,8 +92,26 @@ def _validate_goal(state: LiveState) -> Optional[str]:
     return None
 
 
-def plan(state: LiveState) -> PlanResult:
-    reason = _validate_goal(state)
+def plan(
+    state: LiveState,
+    enterable_channels=_USE_STATE_OCCUPANCY,
+) -> PlanResult:
+    """Find the minimum-step plan.
+
+    ``enterable_channels`` defaults to "everything not externally occupied".
+    When scan verification is used, pass the set of channels whose fresh
+    per-point readings are all clear; only those may be entered.
+    """
+    if enterable_channels is _USE_STATE_OCCUPANCY:
+        enterable = state.candidates - state.externally_occupied
+        blocked_label = "被外场占用"
+    else:
+        enterable = frozenset(enterable_channels) & state.candidates
+        blocked_label = "未通过扫频核对"
+
+    blocked_channels = state.candidates - enterable
+
+    reason = _validate_goal(state, blocked_channels, blocked_label)
     if reason is not None:
         return PlanResult(False, reason, [], None)
 
@@ -113,8 +142,8 @@ def plan(state: LiveState) -> PlanResult:
                 # No two mics may share a channel.
                 if dest in occupied_now:
                     continue
-                # Externally occupied channels can only be kept, not entered.
-                if dest in state.externally_occupied:
+                # Blocked channels can only be kept, not entered.
+                if dest not in enterable:
                     continue
 
                 new_node = list(node)
@@ -142,9 +171,13 @@ def plan(state: LiveState) -> PlanResult:
                     )
                 queue.append(new_node)
 
+    constraint = (
+        "不换入外场占用" if blocked_label == "被外场占用"
+        else "不换入未通过扫频核对的频道"
+    )
     return PlanResult(
         False,
-        "在“每步一支、频道互不相同、不占齐禁配组、不换入外场占用”约束下无法到达目标",
+        f"在“每步一支、频道互不相同、不占齐禁配组、{constraint}”约束下无法到达目标",
         [],
         None,
     )

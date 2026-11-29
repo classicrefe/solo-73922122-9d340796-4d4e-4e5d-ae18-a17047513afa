@@ -18,15 +18,33 @@ FastAPI + SQLite 实现的剧场无线话筒换频排单服务。两支话筒要
   话筒/频道/禁配组改动）都会使版本号 +1；换频单记录出单时的版本，
   查询时返回 `stale`，`reissue` 可按最新实况重排。
 
+### 扫频核对（可选）
+
+- 两个固定测点分开登记读数：`stage_mouth`（舞台口）、`side_stage`（侧台）。
+- 每次上报可只含部分候选频道，每个频道每个测点各填 **UTC 采样时刻** 与
+  **有无外场信号**。采样时刻不得晚于服务收到上报的时刻（否则 400）。
+- 同一测点 + 同一频道以 `sampled_at` **最新**的一条为准；更早或**同刻**的
+  重报不会覆盖原值（响应中列为 `ignored` / `stale_ignored`）。
+- 读数在采样后 **满 60 秒即失效**（59 秒仍有效）。过期或从未上报的测点
+  在查询中标记为需补扫。
+- 可换入 = 未被手工标占 **且** 两个测点都有当前有效、且都报“无外场信号”
+  的读数。已在用的频道可留用，不必换入。
+- 出单可选用扫频结果（`{"use_scan": true}`）；重排默认沿用原单的选项。
+  整张单在**同一判定时刻**（`judgement_at`）判断所有频道的换入资格。
+- 查单时，若当前可换入频道集合与出单时冻结的集合不同，则 `scan_stale` 为
+  真，`expired` 为真——即使其间没有任何新上报（单纯读数到期也会触发）。
+- 未选扫频的单据行为完全照旧，不受读数影响。
+
 ## 目录结构
 
 ```
 app/
-  main.py        FastAPI 路由（话筒、频道、禁配组、换频单、状态）
+  main.py        FastAPI 路由（话筒、频道、禁配组、扫频读数、换频单、状态）
+  scan.py        扫频读数判定（最新取样、60 秒到期、两测点核对）
   planner.py     BFS 最少步数规划器（纯函数，可独立单测）
   database.py    SQLite / SQLAlchemy 模型、版本号与写锁
   schemas.py     Pydantic 请求/响应模型
-tests/           pytest：规划器单测 12 项 + API 集成测试 11 项
+tests/           pytest：规划器单测 + 扫频单测 + API 集成测试
 Dockerfile
 docker-compose.yml
 ```
@@ -56,6 +74,24 @@ docker compose up --build
    按最新实况重排。
 5. 全部执行完后再次 `POST /plans`，返回 0 步（已在目标上）。
 
+## 在 /docs 试“扫频补扫”与“读数到期”
+
+1. `POST /scan/readings`，先只报 `stage_mouth` 一个测点，例如：
+   ```json
+   {"readings": [{"point": "stage_mouth", "channel": "CH3",
+                  "sampled_at": "2026-01-01T12:00:00Z",
+                  "external_signal": false}]}
+   ```
+2. `GET /scan/channels` 可见 CH3 的 `side_stage` 为 `missing`，
+   `needs_rescan_points` 含 `side_stage`。
+3. 补报 `side_stage` 后，CH3 变为 `enterable: true`。
+4. `POST /plans`，body 用 `{"use_scan": true}`；出单返回
+   `judgement_at` 与冻结的 `enterable_channels`。
+5. 试用期：`GET /scan/channels?as_of=<采样后 61 秒的 UTC 时刻>` 可见
+   两个测点均 `expired`，`enterable: false`；不产生任何新上报，
+   `GET /plans/{id}` 也会显示 `scan_stale: true`、`expired: true`。
+6. `POST /plans/{id}/reissue` 默认沿用扫频选项，可按最新读数重排。
+
 ## 主要接口
 
 | 方法 | 路径 | 说明 |
@@ -67,9 +103,11 @@ docker compose up --build
 | PATCH/DELETE | `/mics/{id}` | 修改话筒 |
 | POST | `/mics/{id}/move` | 登记一次实际换频（撞频/外场占用均拦截） |
 | POST/GET/DELETE | `/forbidden-groups[/{id}]` | 禁配组维护 |
-| POST | `/plans` | 按当前实况出最少步数换频单（无解给原因） |
-| GET | `/plans[/{id}]` | 查询单据，含 `stale` 标记 |
-| POST | `/plans/{id}/reissue` | 实况变化后按最新状态重排 |
+| POST | `/plans` | 按当前实况出最少步数换频单（无解给原因）；可传 `{"use_scan": true}` |
+| GET | `/plans[/{id}]` | 查询单据，含 `stale` / `scan_stale` / `expired` 标记 |
+| POST | `/plans/{id}/reissue` | 实况变化后按最新状态重排（默认沿用扫频选项） |
+| POST | `/scan/readings` | 上报部分候选频道的扫频读数（逐测点 UTC 采样时刻 + 有无信号） |
+| GET | `/scan/channels[/{name}]` | 各频道扫频总览：手工标占、何处测到信号、何处需补扫、是否可换入；`as_of` 可试到期 |
 
 ## 本地开发与自测
 
