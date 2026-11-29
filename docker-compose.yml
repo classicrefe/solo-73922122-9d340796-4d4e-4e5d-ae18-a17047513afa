@@ -1,0 +1,21 @@
+services:
+  theatre-mics:
+    build: .
+    container_name: theatre-mics
+    ports:
+      - "8000:8000"
+    environment:
+      # Seed a demo scenario: M1 CH1->CH2, M2 CH2->CH1 with CH3 spare and
+      # CH4 externally occupied; forbidden group {CH3, CH4}.
+      SEED_SAMPLE: "1"
+      MIC_DB_PATH: /data/mics.db
+    volumes:
+      - mic-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mic-data:
